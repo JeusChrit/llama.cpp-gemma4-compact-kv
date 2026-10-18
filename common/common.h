@@ -281,6 +281,11 @@ struct common_params_sampling {
     std::vector<llama_logit_bias> logit_bias;     // logit biases to apply
     std::vector<llama_logit_bias> logit_bias_eog; // pre-calculated logit biases for EOG tokens
 
+    // Persistent CLI-configured sampling overrides. These are kept separate from
+    // per-request logit_bias so server requests cannot clear or replace them.
+    std::vector<llama_token> hard_ban_tokens;                  // always assign -INFINITY
+    std::vector<llama_logit_bias> persistent_logit_bias;       // replace request bias for matching token IDs
+
     // The assistant generation prompt already prefilled into the prompt.
     // Fed to the grammar sampler (to advance past pre-existing tokens) and used
     // to determine the reasoning budget sampler's initial state.

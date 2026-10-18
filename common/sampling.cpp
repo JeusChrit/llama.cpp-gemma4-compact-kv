@@ -330,10 +330,37 @@ struct common_sampler * common_sampler_init(
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
 
+        // Helper to ensure an explicit override replaces, rather than adds to,
+        // any bias supplied by another source for the same token.
+        auto remove_token_biases = [&merged](llama_token token) {
+            for (auto it = merged.begin(); it != merged.end();) {
+                if (it->token == token) {
+                    it = merged.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        };
+
+        // Persistent finite biases override request/CLI --logit-bias values.
+        // This is important because the server schema clears request logit_bias
+        // and then fills it from each OpenAI-compatible API request.
+        for (const auto & bias : params.persistent_logit_bias) {
+            remove_token_biases(bias.token);
+            merged.push_back(bias);
+        }
+
         int32_t n_suppress = 0;
         const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
         for (int32_t i = 0; i < n_suppress; ++i) {
             merged.push_back({ suppress[i], -INFINITY });
+        }
+
+        // Hard bans take absolute precedence over request biases, persistent
+        // biases, and model suppress-token entries.
+        for (const llama_token token : params.hard_ban_tokens) {
+            remove_token_biases(token);
+            merged.push_back({ token, -INFINITY });
         }
 
         if (!merged.empty()) {

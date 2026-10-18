@@ -2269,6 +2269,56 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_sampling());
     add_opt(common_arg(
+        {"--hard-ban-tokens"}, "TOKEN_IDS",
+        "Always ban these token IDs, comma-separated; request logit_bias cannot override them",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("--hard-ban-tokens requires comma-separated token IDs");
+            }
+            std::stringstream ss(value);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                if (item.empty()) {
+                    throw std::invalid_argument("invalid --hard-ban-tokens input");
+                }
+                size_t consumed = 0;
+                const int token = std::stoi(item, &consumed);
+                if (consumed != item.size() || token < 0) {
+                    throw std::invalid_argument("invalid --hard-ban-tokens input");
+                }
+                params.sampling.hard_ban_tokens.push_back(static_cast<llama_token>(token));
+            }
+        }
+    ).set_sampling());
+    add_opt(common_arg(
+        {"--persistent-logit-bias"}, "TOKEN_ID:BIAS_LIST",
+        "Persistent token biases as comma-separated TOKEN_ID:BIAS pairs; these replace request biases for matching IDs",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("--persistent-logit-bias requires TOKEN_ID:BIAS pairs");
+            }
+            std::stringstream ss(value);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                const size_t separator = item.find(':');
+                if (item.empty() || separator == std::string::npos || separator == 0 || separator + 1 >= item.size()) {
+                    throw std::invalid_argument("invalid --persistent-logit-bias input; expected TOKEN_ID:BIAS");
+                }
+
+                const std::string token_text = item.substr(0, separator);
+                const std::string bias_text  = item.substr(separator + 1);
+                size_t token_consumed = 0;
+                size_t bias_consumed  = 0;
+                const int token = std::stoi(token_text, &token_consumed);
+                const float bias = std::stof(bias_text, &bias_consumed);
+                if (token_consumed != token_text.size() || token < 0 || bias_consumed != bias_text.size() || !std::isfinite(bias)) {
+                    throw std::invalid_argument("invalid --persistent-logit-bias input; expected TOKEN_ID:BIAS");
+                }
+                params.sampling.persistent_logit_bias.push_back({static_cast<llama_token>(token), bias});
+            }
+        }
+    ).set_sampling());
+    add_opt(common_arg(
         {"--grammar"}, "GRAMMAR",
         "BNF-like grammar to constrain generations (see samples in grammars/ dir)",
         [](common_params & params, const std::string & value) {
