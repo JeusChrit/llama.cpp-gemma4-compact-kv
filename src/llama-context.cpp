@@ -734,7 +734,7 @@ void llama_context::sched_release() {
         released += ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
     }
 
-    gf_res_prev.reset();
+    gf_res_prev = {};
     gf_res_reserve.reset();
     sched.reset();
 

@@ -922,7 +922,9 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                     embd,
                     slot.prompt.tokens.pos_next(),
                     slot.id,
-                    llama_n_batch(slot.ctx_tgt),
+                    mtmd_decode_use_non_causal(mctx, chunk.get())
+                                ? llama_n_ubatch(slot.ctx_tgt)
+                                : llama_n_batch(slot.ctx_tgt),
                     &new_n_past,
                     cb,
                     &cb_data
@@ -1397,7 +1399,7 @@ private:
             {
                 const int n_ubatch = llama_n_ubatch(ctx_tgt);
                 const bool is_mixed = use_mixed_batch();
-                if (is_mixed || mmproj_usage.use_non_causal) {
+                if (is_mixed) {
                     const int n_max = is_mixed ? n_ubatch / 2 : n_ubatch;
                     if (mmproj_usage.image_max_tokens > n_max) {
                         SRV_WRN("cap image_max_tokens (original=%d) to %d (n_ubatch = %d) because %s\n", mmproj_usage.image_max_tokens, n_max, n_ubatch,
@@ -4349,6 +4351,8 @@ private:
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx,
                             params_base.mmproj_vram_swap ? &swap : nullptr);
                 });
+                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+            }
 
             if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
                 SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
