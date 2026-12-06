@@ -237,6 +237,31 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             cb(Qcur, "Qcur_pos", il);
         }
 
+        const bool compact_kv = model.is_gemma4_compact_kv(il, cparams.flash_attn && !cparams.training);
+
+        auto slice_head_3d = [&](ggml_tensor * t, int64_t off, int64_t len) {
+            return ggml_view_3d(ctx0, t, len, t->ne[1], t->ne[2], t->nb[1], t->nb[2], off * t->nb[0]);
+        };
+
+        if (compact_kv) {
+            // arXiv:2611.23035: fold attn_k_norm (w_U) into unrotated Q dims and permute Q to [R_0|R_1 | U_0*w_U0|U_1*w_U1]
+            const uint32_t il_kv = hparams.has_kv(il) ? (uint32_t) il : (uint32_t) (hparams.n_layer_kv_from_start - 1);
+            ggml_tensor * w = model.layers[il_kv].attn_k_norm;
+
+            ggml_tensor * w_U0 = ggml_view_1d(ctx0, w, 192,  64 * w->nb[0]);
+            ggml_tensor * w_U1 = ggml_view_1d(ctx0, w, 192, 320 * w->nb[0]);
+            ggml_tensor * w_U  = ggml_concat(ctx0, w_U0, w_U1, 0);
+
+            ggml_tensor * Q_R0 = slice_head_3d(Qcur,   0,  64);
+            ggml_tensor * Q_U0 = slice_head_3d(Qcur,  64, 192);
+            ggml_tensor * Q_R1 = slice_head_3d(Qcur, 256,  64);
+            ggml_tensor * Q_U1 = slice_head_3d(Qcur, 320, 192);
+
+            ggml_tensor * Q_R  = ggml_concat(ctx0, Q_R0, Q_R1, 0);
+            ggml_tensor * Q_U  = ggml_mul(ctx0, ggml_concat(ctx0, Q_U0, Q_U1, 0), w_U);
+            Qcur = ggml_concat(ctx0, Q_R, Q_U, 0);
+        }
+
         // self-attention
         if (hparams.has_kv(il)) {
             ggml_tensor * Kcur;
@@ -271,14 +296,54 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
 
             cb(Kcur, "Kcur_pos", il);
 
-            cur = build_attn(inp_attn, model.layers[il].wo,
-                    nullptr, model.layers[il].wo_s, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
-                    hparams.f_attention_scale, il);
+            if (compact_kv) {
+                // Pack 640-element row: [K_R0(64) | K_R1(64) | V_U0(192) | V_U1(192) | V_R0(64) | V_R1(64)]
+                ggml_tensor * K_R0 = slice_head_3d(Kcur,   0,  64);
+                ggml_tensor * K_R1 = slice_head_3d(Kcur, 256,  64);
+                ggml_tensor * V_U0 = slice_head_3d(Vcur,  64, 192);
+                ggml_tensor * V_U1 = slice_head_3d(Vcur, 320, 192);
+                ggml_tensor * V_R0 = slice_head_3d(Vcur,   0,  64);
+                ggml_tensor * V_R1 = slice_head_3d(Vcur, 256,  64);
+
+                ggml_tensor * K_R  = ggml_concat(ctx0, K_R0, K_R1, 0);
+                ggml_tensor * V_U  = ggml_concat(ctx0, V_U0, V_U1, 0);
+                ggml_tensor * V_R  = ggml_concat(ctx0, V_R0, V_R1, 0);
+                ggml_tensor * KV_compact = ggml_concat(ctx0, ggml_concat(ctx0, K_R, V_U, 0), V_R, 0);
+
+                cur = build_attn(inp_attn, nullptr,
+                        nullptr, nullptr, Qcur, KV_compact, nullptr, nullptr, nullptr, nullptr,
+                        hparams.f_attention_scale, il);
+            } else {
+                cur = build_attn(inp_attn, model.layers[il].wo,
+                        nullptr, model.layers[il].wo_s, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
+                        hparams.f_attention_scale, il);
+            }
         } else {
             // reuse KV cache of earlier layers
-            cur = build_attn(inp_attn,
-                    model.layers[il].wo, nullptr, model.layers[il].wo_s,
-                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+            if (compact_kv) {
+                cur = build_attn(inp_attn,
+                        nullptr, nullptr, nullptr,
+                        Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+            } else {
+                cur = build_attn(inp_attn,
+                        model.layers[il].wo, nullptr, model.layers[il].wo_s,
+                        Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+            }
+        }
+
+        if (compact_kv) {
+            // Un-permute attention output from [U_0(192) | U_1(192) | R_0(64) | R_1(64)] back to [R_0 | U_0 | R_1 | U_1]
+            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+            ggml_tensor * O_U0 = slice_head_3d(cur,   0, 192);
+            ggml_tensor * O_U1 = slice_head_3d(cur, 192, 192);
+            ggml_tensor * O_R0 = slice_head_3d(cur, 384,  64);
+            ggml_tensor * O_R1 = slice_head_3d(cur, 448,  64);
+
+            ggml_tensor * O_lo = ggml_concat(ctx0, O_R0, O_U0, 0);
+            ggml_tensor * O_hi = ggml_concat(ctx0, O_R1, O_U1, 0);
+            cur = ggml_concat(ctx0, O_lo, O_hi, 0);
+            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
         }
 
         // TODO @ngxson : strip unused token right after the last KV layer to speed up prompt processing

@@ -153,8 +153,46 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
                              freq_base_l, freq_scale_l, ext_factor, attn_factor, beta_fast, beta_slow);
         cb(Qcur, "Qcur_pos", il);
 
-        cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
-                Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+        const uint32_t il_other = model_other->hparams.n_layer() - 1;
+        const bool compact_kv = !is_swa && model_other->is_gemma4_compact_kv(il_other, cparams.flash_attn && !cparams.training);
+
+        if (compact_kv) {
+            auto slice_head_3d = [&](ggml_tensor * t, int64_t off, int64_t len) {
+                return ggml_view_3d(ctx0, t, len, t->ne[1], t->ne[2], t->nb[1], t->nb[2], off * t->nb[0]);
+            };
+
+            ggml_tensor * w = model_other->layers[il_other].attn_k_norm;
+            ggml_tensor * w_U0 = ggml_view_1d(ctx0, w, 192,  64 * w->nb[0]);
+            ggml_tensor * w_U1 = ggml_view_1d(ctx0, w, 192, 320 * w->nb[0]);
+            ggml_tensor * w_U  = ggml_concat(ctx0, w_U0, w_U1, 0);
+
+            ggml_tensor * Q_R0 = slice_head_3d(Qcur,   0,  64);
+            ggml_tensor * Q_U0 = slice_head_3d(Qcur,  64, 192);
+            ggml_tensor * Q_R1 = slice_head_3d(Qcur, 256,  64);
+            ggml_tensor * Q_U1 = slice_head_3d(Qcur, 320, 192);
+
+            ggml_tensor * Q_R  = ggml_concat(ctx0, Q_R0, Q_R1, 0);
+            ggml_tensor * Q_U  = ggml_mul(ctx0, ggml_concat(ctx0, Q_U0, Q_U1, 0), w_U);
+            Qcur = ggml_concat(ctx0, Q_R, Q_U, 0);
+
+            cur = build_attn(inp_attn, nullptr, nullptr, nullptr,
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+
+            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+            ggml_tensor * O_U0 = slice_head_3d(cur,   0, 192);
+            ggml_tensor * O_U1 = slice_head_3d(cur, 192, 192);
+            ggml_tensor * O_R0 = slice_head_3d(cur, 384,  64);
+            ggml_tensor * O_R1 = slice_head_3d(cur, 448,  64);
+
+            ggml_tensor * O_lo = ggml_concat(ctx0, O_R0, O_U0, 0);
+            ggml_tensor * O_hi = ggml_concat(ctx0, O_R1, O_U1, 0);
+            cur = ggml_concat(ctx0, O_lo, O_hi, 0);
+            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+            cur = build_lora_mm(model.layers[il].wo, cur);
+        } else {
+            cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+        }
 
         if (il == n_layer_nextn - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0, cur,  inp_out_ids);

@@ -894,6 +894,7 @@ struct llama_model {
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
 
     ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
+    bool is_gemma4_compact_kv(uint32_t il, bool flash_attn) const;
 
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
 
