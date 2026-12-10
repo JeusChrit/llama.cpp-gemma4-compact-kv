@@ -1039,6 +1039,7 @@ public:
 
             mtmd_context_params mp = mtmd_context_params_default();
             mp.use_gpu          = true;
+            mp.host_weights     = params_base.mmproj_host_weights;
             mp.device           = params_base.mmproj_device;
             mp.print_timings    = false;
             mp.warmup           = false; // one-shot: a warmup encode would double the cost
