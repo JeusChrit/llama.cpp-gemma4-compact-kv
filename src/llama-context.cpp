@@ -1650,6 +1650,12 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
     embd_seq.clear();
 
+    // [PATCH_MTP_SYNC_1] ensure target finished writing h_nextn & shared KV before MTP decode (#31077 / #33673)
+    if (cparams.ctx_other != nullptr) {
+        cparams.ctx_other->synchronize();
+        synchronize();
+    }
+
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
     }
@@ -1935,6 +1941,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         synchronize();
     }
     embd_seq.clear();
+
+    // [PATCH_MTP_SYNC_1] ensure target finished writing h_nextn & shared KV before MTP decode (#31077 / #33673)
+    if (cparams.ctx_other != nullptr) {
+        cparams.ctx_other->synchronize();
+        synchronize();
+    }
 
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
@@ -3879,6 +3891,12 @@ void llama_context::opt_epoch_iter(
         n_queued_tokens += n_tokens_all;
 
         embd_seq.clear();
+
+    // [PATCH_MTP_SYNC_1] ensure target finished writing h_nextn & shared KV before MTP decode (#31077 / #33673)
+    if (cparams.ctx_other != nullptr) {
+        cparams.ctx_other->synchronize();
+        synchronize();
+    }
 
         uint32_t n_outputs_all = n_tokens_all;
 

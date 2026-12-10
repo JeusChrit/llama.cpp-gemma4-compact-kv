@@ -307,6 +307,11 @@ struct server_slot {
     server_prompt prompt;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
+        // [PATCH_PROMPT_SAVE_GUARD] sync streams & catch bad_alloc in prompt_save (#29579)
+        try {
+            if (ctx_tgt) { llama_synchronize(ctx_tgt); }
+            if (ctx_dft) { llama_synchronize(ctx_dft); }
+
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -330,6 +335,11 @@ struct server_slot {
         }
 
         return true;
+    
+        } catch (const std::exception & e) {
+            SRV_WRN("%s: prompt_save failed (%s), skipping cache entry\\n", __func__, e.what());
+            return false;
+        }
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
@@ -2715,15 +2725,26 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        // [PATCH_CKPT_GUARD] sync streams & catch bad_alloc so failed checkpoints never abort server (#29391)
+        try {
+            llama_synchronize(ctx_tgt);
+            if (ctx_dft) { llama_synchronize(ctx_dft); }
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            // stash the draft's speculative state with the checkpoint
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
-        SLT_TRC(slot,
-                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
-                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+            SLT_TRC(slot,
+                    "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                    (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
+                    cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        } catch (const std::exception & e) {
+            SLT_WRN(slot, "failed to create context checkpoint (%s), skipping\n", e.what());
+            slot.prompt.checkpoints.erase(
+                std::remove_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                    [&](const auto & cp) { return &cp == &cur; }),
+                slot.prompt.checkpoints.end());
+        }
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -3425,7 +3446,11 @@ private:
             return;
         }
 
-        GGML_ASSERT(batch.slot_batched || batch.size() == 0);
+        // [PATCH_BATCH_GUARD] clean orphaned batch tokens after slot exception instead of aborting (#29391)
+        if (!batch.slot_batched && batch.size() > 0) {
+            SRV_WRN("%s: clearing %d orphaned batch tokens after slot exception\n", __func__, (int) batch.size());
+            batch.truncate(0);
+        }
 
         if (batch.slot_batched) {
             auto & slot_batched      = batch.slot_batched;
@@ -3632,7 +3657,11 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                // [PATCH_SPEC_SYNC_DRAFT] strict target <-> MTP CUDA stream handoff (#31077 / #33673)
+                llama_synchronize(ctx_tgt);
+                if (ctx_dft) { llama_synchronize(ctx_dft); }
                 common_speculative_draft(spec.get());
+                if (ctx_dft) { llama_synchronize(ctx_dft); }
             });
         }
 
@@ -4474,7 +4503,11 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                // [PATCH_SPEC_SYNC_PROC] strict target <-> MTP CUDA stream handoff (#31077 / #26827)
+                llama_synchronize(ctx_tgt);
+                if (ctx_dft) { llama_synchronize(ctx_dft); }
                 ok = common_speculative_process(spec.get(), batch.view);
+                if (ctx_dft) { llama_synchronize(ctx_dft); }
             });
 
             if (!ok) {
