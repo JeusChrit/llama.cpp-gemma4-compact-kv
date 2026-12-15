@@ -600,7 +600,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         float        * const __restrict__ KQ_rowsum,
         const int jt,
         const int kb0,
-        const int k_VKQ_sup) {
+        const int k_VKQ_sup,
+        const float   * const __restrict__ keqv_k_norm      = nullptr,
+        const int32_t * const __restrict__ keqv_kv_pos      = nullptr,
+        const float                        keqv_theta_scale = 0.0f) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     constexpr int  warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int  ncols           = ncols1 * ncols2;
@@ -659,6 +662,55 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 cp_async_wait_all();
             }
             __syncthreads();
+
+            if constexpr (DKQ == 512 && DV == 512) {
+                if (keqv_k_norm != nullptr) {
+                    const bool has_r0 = (k0_start < 32  && k0_stop > 0);
+                    const bool has_r1 = (k0_start < 160 && k0_stop > 128);
+                    if (has_r0 || has_r1) {
+                        const int r = threadIdx.x;
+                        if (r < 32) {
+                            const float w0 = keqv_k_norm[2*r + 0];
+                            const float w1 = keqv_k_norm[2*r + 1];
+                            const float w2 = keqv_k_norm[2*r + 256];
+                            const float w3 = keqv_k_norm[2*r + 257];
+                            const float inv_f0 = powf(keqv_theta_scale, (float)(2*r + 0));
+                            const float inv_f1 = powf(keqv_theta_scale, (float)(2*r + 1));
+
+                            const int i_end = oob_check ? k_VKQ_sup : nbatch_fa;
+                            for (int i = threadIdx.y; i < i_end; i += nwarps) {
+                                const int kv_idx = k_VKQ_0 + i;
+                                const int32_t p_i = keqv_kv_pos[kv_idx];
+                                const float pos = p_i >= 0 ? (float) p_i : 0.0f;
+
+                                const half2 v_lo = K_h2[int64_t(kv_idx)*stride_K + r];
+                                const half2 v_hi = K_h2[int64_t(kv_idx)*stride_K + (r + 128)];
+
+                                const float x0 = __low2float(v_lo)  * w0;
+                                const float x1 = __high2float(v_lo) * w1;
+                                const float y0 = __low2float(v_hi)  * w2;
+                                const float y1 = __high2float(v_hi) * w3;
+
+                                float s0, c0, s1, c1;
+                                sincosf(pos * inv_f0, &s0, &c0);
+                                sincosf(pos * inv_f1, &s1, &c1);
+
+                                if (has_r0 && r >= k0_start && r < k0_stop) {
+                                    const int col = r - k0_start;
+                                    *swizzle<stride_tile_K>(tile_K, i*stride_tile_K + col, i) =
+                                        make_half2(x0*c0 - y0*s0, x1*c1 - y1*s1);
+                                }
+                                if (has_r1 && (r + 128) >= k0_start && (r + 128) < k0_stop) {
+                                    const int col = (r + 128) - k0_start;
+                                    *swizzle<stride_tile_K>(tile_K, i*stride_tile_K + col, i) =
+                                        make_half2(x0*s0 + y0*c0, x1*s1 + y1*c1);
+                                }
+                            }
+                        }
+                        __syncthreads();
+                    }
+                }
+            }
         }
 
         // Calculate tile of KQ:
@@ -1211,7 +1263,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const int jt,
         const int zt_gqa,
         const int kb0_start,
-        const int kb0_stop) {
+        const int kb0_stop,
+        const float   * const __restrict__ keqv_k_norm      = nullptr,
+        const int32_t * const __restrict__ keqv_kv_pos      = nullptr,
+        const float                        keqv_theta_scale = 0.0f) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -1357,7 +1412,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, keqv_k_norm, keqv_kv_pos, keqv_theta_scale);
         }
         constexpr bool last_iter = true;
         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
@@ -1366,7 +1421,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
               T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+             KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, keqv_k_norm, keqv_kv_pos, keqv_theta_scale);
     } else {
         constexpr bool oob_check = false;
         for (; kb0 < kb0_stop-1; ++kb0) {
@@ -1377,7 +1432,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+                 KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, keqv_k_norm, keqv_kv_pos, keqv_theta_scale);
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
@@ -1386,7 +1441,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-             KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+             KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, keqv_k_norm, keqv_kv_pos, keqv_theta_scale);
     }
 
     // With multi-stage loading there is no __syncthreads at the end of the iter,
@@ -1794,8 +1849,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
 }
 
 template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse>
-__launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
-static __global__ void flash_attn_ext_f16(
+static __device__ __forceinline__ void flash_attn_ext_f16_impl(
         const char * Q_ptr,
         const char * K_ptr,
         const char * V_ptr,
@@ -1816,7 +1870,10 @@ static __global__ void flash_attn_ext_f16(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+        const float   * keqv_k_norm,
+        const int32_t * keqv_kv_pos,
+        const float     keqv_theta_scale) {
     ggml_cuda_pdl_sync(); // TODO optimize placement
 #if defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
     const char * GGML_CUDA_RESTRICT Q              = Q_ptr;
@@ -1938,12 +1995,12 @@ static __global__ void flash_attn_ext_f16(
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, keqv_k_norm, keqv_kv_pos ? keqv_kv_pos + int64_t(sequence)*ne11 : nullptr, keqv_theta_scale);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, keqv_k_norm, keqv_kv_pos ? keqv_kv_pos + int64_t(sequence)*ne11 : nullptr, keqv_theta_scale);
         }
 
         kbc += iter_k;
@@ -1987,7 +2044,7 @@ static __global__ void flash_attn_ext_f16(
     constexpr bool needs_fixup = false;
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, keqv_k_norm, keqv_kv_pos ? keqv_kv_pos + int64_t(sequence)*ne11 : nullptr, keqv_theta_scale);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -2003,6 +2060,75 @@ static __global__ void flash_attn_ext_f16(
 }
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);
+
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse>
+__launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
+static __global__ void flash_attn_ext_f16(
+        const char * Q_ptr,
+        const char * K_ptr,
+        const char * V_ptr,
+        const char * mask_ptr,
+        const char * sinks_ptr,
+        const int  * KV_max_ptr,
+        float      * dst_ptr,
+        float2     * dst_meta_ptr,
+        const float scale,
+        const float max_bias,
+        const float m0,
+        const float m1,
+        const uint32_t n_head_log2,
+        const float logit_softcap,
+        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
+                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
+                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
+                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
+                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+    flash_attn_ext_f16_impl<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse>(
+        Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr,
+        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+        ne00, ne01, ne02, ne03, nb01, nb02, nb03,
+        ne10, ne11, ne12, ne13, nb11, nb12, nb13,
+        nb21, nb22, nb23, ne31, ne32, ne33, nb31, nb32, nb33,
+        nullptr, nullptr, 0.0f);
+}
+
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse>
+__launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
+static __global__ void flash_attn_ext_f16_keqv(
+        const char * Q_ptr,
+        const char * K_ptr,
+        const char * V_ptr,
+        const char * mask_ptr,
+        const char * sinks_ptr,
+        const int  * KV_max_ptr,
+        float      * dst_ptr,
+        float2     * dst_meta_ptr,
+        const float scale,
+        const float max_bias,
+        const float m0,
+        const float m1,
+        const uint32_t n_head_log2,
+        const float logit_softcap,
+        const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
+                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+        const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
+                            const int32_t nb11, const int32_t nb12, const int64_t nb13,
+                            const int32_t nb21, const int32_t nb22, const int64_t nb23,
+                            const int32_t ne31, const int32_t ne32, const int32_t ne33,
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+        const float   * keqv_k_norm,
+        const int32_t * keqv_kv_pos,
+        const float     keqv_theta_scale) {
+    flash_attn_ext_f16_impl<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse>(
+        Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr,
+        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+        ne00, ne01, ne02, ne03, nb01, nb02, nb03,
+        ne10, ne11, ne12, ne13, nb11, nb12, nb13,
+        nb21, nb22, nb23, ne31, ne32, ne33, nb31, nb32, nb33,
+        keqv_k_norm, keqv_kv_pos, keqv_theta_scale);
+}
 
 template <int DKQ, int DV, int ncols1, int ncols2>
 void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2050,6 +2176,25 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 #else
     using fattn_kernel_ptr_t = fattn_kernel_t;
 #endif // defined(GGML_USE_HIP)
+    if constexpr (DKQ == 512 && DV == 512) {
+        float keqv_theta_scale = 0.0f;
+        memcpy(&keqv_theta_scale, (const float *) KQV->op_params + 5, sizeof(float));
+        if (keqv_theta_scale != 0.0f && logit_softcap == 0.0f) {
+            constexpr bool use_logit_softcap = false;
+            constexpr bool use_sparse_kernel = false;
+            fattn_kernel_keqv_t fattn_kernel_keqv = flash_attn_ext_f16_keqv<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel>;
+            static bool shared_memory_limit_raised_keqv[GGML_CUDA_MAX_DEVICES] = {false};
+            if (!shared_memory_limit_raised_keqv[id]) {
+                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void *>(fattn_kernel_keqv), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+                shared_memory_limit_raised_keqv[id] = true;
+            }
+            const bool async_kv_preload = nstages == 2 && !use_sparse_kernel;
+            launch_fattn<DV, ncols1, ncols2>
+                (ctx, dst, fattn_kernel_keqv, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse_kernel, warp_size_host, async_kv_preload);
+            return;
+        }
+    }
+
     fattn_kernel_t fattn_kernel;
     bool use_sparse = false;
     if (logit_softcap == 0.0f) {

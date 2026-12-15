@@ -206,8 +206,9 @@ llama_kv_cache::llama_kv_cache(
         }
 
                 // [TAG_V_CACHE_VARIABLE]
-        const bool compact_kv = model.is_gemma4_compact_kv(il, !v_trans);
-        const uint32_t n_embd_k_gqa = compact_kv ? 640 * hparams.n_head_kv(il) : hparams.n_embd_k_gqa(il);
+        const int compact_mode = model.gemma4_compact_kv_mode(il, !v_trans);
+        const bool compact_kv  = compact_mode != 0;
+        const uint32_t n_embd_k_gqa = compact_mode == 640 ? 640 * hparams.n_head_kv(il) : hparams.n_embd_k_gqa(il);
         const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
 
         const char * dev_name = "CPU";
@@ -235,8 +236,9 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla && !compact_kv;
         if (compact_kv) {
-            LLAMA_LOG_INFO("%s: layer %3d: Gemma 4 compact 640-dim K=V cache active (type = %s, 37.5%% smaller)\n",
-                    __func__, il, ggml_type_name(type_k_layer));
+            LLAMA_LOG_INFO("%s: layer %3d: Gemma 4 compact %d-dim K=V cache active (type = %s, %s)\n",
+                    __func__, il, compact_mode, ggml_type_name(type_k_layer),
+                    compact_mode == 512 ? "50% smaller, on-the-fly RoPE" : "37.5% smaller");
         }
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k_layer, n_embd_k_gqa, kv_size, n_stream) : nullptr;
@@ -1343,14 +1345,16 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
         const uint32_t ns                  = sinfo.s1 - sinfo.s0 + 1;
 
         GGML_ASSERT(!v_trans);
-        GGML_ASSERT(n_embd_head_storage == 640);
+        GGML_ASSERT(n_embd_head_storage == 640 || n_embd_head_storage == 512);
+
+        const size_t v_off = n_embd_head_storage == 640 ? ggml_row_size(k->type, 128) : 0;
 
         return ggml_view_4d(ctx, k,
                 hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, ns,
                 ggml_row_size(k->type, n_embd_head_storage),
                 ggml_row_size(k->type, n_embd_k_gqa),
                 ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-                ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0 + ggml_row_size(k->type, 128));
+                ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0 + v_off);
     }
 
     const uint64_t kv_size      = get_size();
@@ -1497,6 +1501,34 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
     ggml_set_name(v_idxs, "attn_inp_v_idxs");
 
     return v_idxs;
+}
+
+ggml_tensor * llama_kv_cache::build_input_kv_pos(ggml_context * ctx, uint32_t n_kv, const slot_info & sinfo) const {
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    ggml_tensor * kv_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, ns);
+    ggml_set_input(kv_pos);
+    ggml_set_name(kv_pos, "attn_inp_kv_pos");
+    return kv_pos;
+}
+
+void llama_kv_cache::set_input_kv_pos(ggml_tensor * dst, const slot_info & sinfo) const {
+    if (!dst || !dst->buffer) {
+        return;
+    }
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    const uint32_t n_kv = (uint32_t) dst->ne[0];
+    const uint32_t ns   = sinfo.s1 - sinfo.s0 + 1;
+    int32_t * data = (int32_t *) dst->data;
+    for (uint32_t s = 0; s < ns; ++s) {
+        const auto & cells = v_cells[sinfo.s0 + s];
+        const uint32_t n_cells = std::min<uint32_t>(n_kv, cells.size());
+        for (uint32_t i = 0; i < n_cells; ++i) {
+            data[s * n_kv + i] = cells.is_empty(i) ? -1 : cells.pos_get(i);
+        }
+        for (uint32_t i = n_cells; i < n_kv; ++i) {
+            data[s * n_kv + i] = -1;
+        }
+    }
 }
 
 ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
@@ -2956,6 +2988,10 @@ ggml_tensor * llama_kv_cache_context::build_input_v_idxs(ggml_context * ctx, con
     return kv->build_input_v_idxs(ctx, ubatch);
 }
 
+ggml_tensor * llama_kv_cache_context::build_input_kv_pos(ggml_context * ctx) const {
+    return kv->build_input_kv_pos(ctx, get_n_kv(), sinfos[i_cur]);
+}
+
 ggml_tensor * llama_kv_cache_context::build_input_k_rot(ggml_context * ctx) const {
     return kv->build_input_k_rot(ctx);
 }
@@ -2974,6 +3010,10 @@ void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_kv_pos(ggml_tensor * dst) const {
+    kv->set_input_kv_pos(dst, sinfos[i_cur]);
 }
 
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {

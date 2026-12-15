@@ -5613,6 +5613,22 @@ void ggml_flash_attn_ext_add_sinks(
     a->src[4] = sinks;
 }
 
+void ggml_flash_attn_ext_set_keqv(
+        struct ggml_tensor * a,
+        struct ggml_tensor * k_norm,
+        struct ggml_tensor * kv_pos,
+        float                theta_scale) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[3] != NULL);
+    GGML_ASSERT(a->src[4] == NULL);
+    GGML_ASSERT(k_norm != NULL && k_norm->type == GGML_TYPE_F32);
+    GGML_ASSERT(kv_pos != NULL && kv_pos->type == GGML_TYPE_I32);
+
+    a->src[4] = k_norm;
+    a->src[5] = kv_pos;
+    ggml_set_op_params_f32(a, 5, theta_scale);
+}
+
 // ggml_flash_attn_back
 
 struct ggml_tensor * ggml_flash_attn_back(

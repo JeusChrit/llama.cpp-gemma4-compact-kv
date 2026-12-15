@@ -154,13 +154,27 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
         cb(Qcur, "Qcur_pos", il);
 
         const uint32_t il_other = model_other->hparams.n_layer() - 1;
-        const bool compact_kv = !is_swa && model_other->is_gemma4_compact_kv(il_other, cparams.flash_attn && !cparams.training);
+        const int compact_mode  = !is_swa ? model_other->gemma4_compact_kv_mode(il_other, cparams.flash_attn && !cparams.training) : 0;
 
-        if (compact_kv) {
-            auto slice_head_3d = [&](ggml_tensor * t, int64_t off, int64_t len) {
-                return ggml_view_3d(ctx0, t, len, t->ne[1], t->ne[2], t->nb[1], t->nb[2], off * t->nb[0]);
-            };
+        auto slice_head_3d = [&](ggml_tensor * t, int64_t off, int64_t len) {
+            return ggml_view_3d(ctx0, t, len, t->ne[1], t->ne[2], t->nb[1], t->nb[2], off * t->nb[0]);
+        };
 
+        if (compact_mode == 512) {
+            ggml_tensor * w = model_other->layers[il_other].attn_k_norm;
+            ggml_tensor * Q_R0 = slice_head_3d(Qcur,   0,  64);
+            ggml_tensor * Q_U0 = ggml_mul(ctx0, ggml_cont(ctx0, slice_head_3d(Qcur,  64, 192)), ggml_view_1d(ctx0, w, 192,  64 * w->nb[0]));
+            ggml_tensor * Q_R1 = slice_head_3d(Qcur, 256,  64);
+            ggml_tensor * Q_U1 = ggml_mul(ctx0, ggml_cont(ctx0, slice_head_3d(Qcur, 320, 192)), ggml_view_1d(ctx0, w, 192, 320 * w->nb[0]));
+            Qcur = ggml_concat(ctx0, ggml_concat(ctx0, Q_R0, Q_U0, 0), ggml_concat(ctx0, Q_R1, Q_U1, 0), 0);
+
+            const float freq_base_other = model_other->get_rope_freq_base(cparams, il_other);
+            const float keqv_theta_scale = powf(freq_base_other, -2.0f / (float) model_other->hparams.n_rot(il_other));
+
+            cur = build_attn(inp_attn, model.layers[il].wo, nullptr, nullptr,
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il,
+                    w, keqv_theta_scale);
+        } else if (compact_mode == 640) {
             ggml_tensor * w = model_other->layers[il_other].attn_k_norm;
             ggml_tensor * w_U0 = ggml_view_1d(ctx0, w, 192,  64 * w->nb[0]);
             ggml_tensor * w_U1 = ggml_view_1d(ctx0, w, 192, 320 * w->nb[0]);

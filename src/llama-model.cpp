@@ -2753,24 +2753,44 @@ float llama_model::get_rope_freq_scale(const llama_cparams & cparams, int il) co
     return hparams.is_swa(il) ? hparams.rope_freq_scale_train_swa : cparams.rope_freq_scale;
 }
 
-bool llama_model::is_gemma4_compact_kv(uint32_t il, bool flash_attn) const {
+int llama_model::gemma4_compact_kv_mode(uint32_t il, bool flash_attn) const {
     static const bool disabled = getenv("LLAMA_GEMMA4_NO_COMPACT_KV") != nullptr &&
                                  atoi(getenv("LLAMA_GEMMA4_NO_COMPACT_KV")) != 0;
-    if (disabled || !flash_attn || arch != LLM_ARCH_GEMMA4) {
-        return false;
+    static const int req_mode = getenv("LLAMA_GEMMA4_KEQV_MODE") != nullptr
+                                ? atoi(getenv("LLAMA_GEMMA4_KEQV_MODE")) : 512;
+    if (disabled || req_mode == 0 || !flash_attn || arch != LLM_ARCH_GEMMA4) {
+        return 0;
     }
     if (hparams.is_swa(il)) {
-        return false;
+        return 0;
     }
     if (hparams.n_embd_head_k(il) != 512 || hparams.n_embd_head_v(il) != 512 || hparams.n_rot(il) != 512) {
-        return false;
+        return 0;
     }
     const uint32_t il_kv = hparams.has_kv(il) ? il : (uint32_t) (hparams.n_layer_kv_from_start - 1);
     if (il_kv >= layers.size()) {
-        return false;
+        return 0;
     }
     const auto & l = layers[il_kv];
-    return l.wv == nullptr && l.wqkv == nullptr && l.attn_k_norm != nullptr && l.rope_freqs != nullptr;
+    if (!(l.wv == nullptr && l.wqkv == nullptr && l.attn_k_norm != nullptr && l.rope_freqs != nullptr)) {
+        return 0;
+    }
+    if (req_mode == 512 && l.attn_k_norm->type == GGML_TYPE_F32 &&
+        hparams.rope_freq_scale_train == 1.0f && hparams.yarn_ext_factor <= 0.0f) {
+        auto * dev = dev_layer(il_kv);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            strstr(ggml_backend_dev_name(dev), "CUDA") != nullptr) {
+            return 512;
+        }
+    } else if (req_mode == 512 && il == 5) {
+        LLAMA_LOG_WARN("%s: 512-dim keqv fallback to 640 (k_norm_type=%s, freq_scale=%.3f, yarn_ext=%.3f)\n",
+                __func__, ggml_type_name(l.attn_k_norm->type), hparams.rope_freq_scale_train, hparams.yarn_ext_factor);
+    }
+    return 640;
+}
+
+bool llama_model::is_gemma4_compact_kv(uint32_t il, bool flash_attn) const {
+    return gemma4_compact_kv_mode(il, flash_attn) != 0;
 }
 
 ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int il) const {
